@@ -18,6 +18,7 @@ jobs:
     name: Compiler (${{ matrix.target }})
     runs-on: macos-15-intel
     strategy:
+      fail-fast: false
       matrix:
         include:
           - target: aarch64-apple-darwin
@@ -40,9 +41,16 @@ jobs:
           cd ruffle
           patch -p1 --forward --fuzz=0 < ../ruffle-exio.patch
 
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            ruffle
+            launcher
+          key: ${{ matrix.target }}
+
       - name: Compiler Ruffle
         working-directory: ruffle
-        run: cargo build --locked --release --package ruffle_desktop --target ${{ matrix.target }}
+        run: cargo build --locked --release --package ruffle_desktop --features fontconfig-dlopen,jpegxr --target ${{ matrix.target }}
 
       - name: Compiler le launcher
         working-directory: launcher

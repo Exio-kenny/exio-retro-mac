@@ -104,7 +104,8 @@ jobs:
           codesign --verify --verbose "$APP"
           cp LISEZ-MOI-MAC.txt dist/
           ln -s /Applications dist/Applications
-          hdiutil create -volname "EXio Retro" -srcfolder dist -ov -format UDZO EXio-Retro-mac.dmg
+          TAILLE=$(( $(du -sm dist | cut -f1) + 40 ))m
+          hdiutil create -volname "EXio Retro" -srcfolder dist -fs HFS+ -size "$TAILLE" -ov -format UDZO EXio-Retro-mac.dmg
           shasum -a 256 EXio-Retro-mac.dmg
 
       - uses: actions/upload-artifact@v4

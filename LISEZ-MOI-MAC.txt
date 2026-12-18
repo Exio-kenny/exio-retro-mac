@@ -1,0 +1,23 @@
+EXio Retro pour Mac
+===================
+
+Installation
+1. Ouvre EXio-Retro-mac.dmg.
+2. Glisse « EXio Retro » dans le dossier « Applications ».
+
+Premier lancement (une seule fois)
+L'application n'est pas encore signée par Apple, donc macOS la bloque au premier lancement :
+1. Double-clique sur « EXio Retro » dans Applications. macOS affiche un message : clique sur « OK » ou « Terminé ».
+2. Ouvre Réglages Système > Confidentialité et sécurité.
+3. En bas, à côté de « EXio Retro a été bloqué », clique sur « Ouvrir quand même », puis confirme.
+   (Sur un macOS plus ancien : clic droit sur l'application > Ouvrir > Ouvrir.)
+Ensuite, l'application s'ouvre normalement.
+
+Utilisation
+- Au premier lancement, le jeu se télécharge (environ 540 Mo). Les lancements suivants ne
+  récupèrent que les mises à jour.
+- Le jeu s'ouvre ensuite dans sa propre fenêtre. Connecte-toi comme d'habitude.
+- Les fichiers du jeu sont rangés dans : ~/Library/Application Support/EXio Retro
+
+Fonctionne sur les Mac à puce Apple (M1, M2, M3...) et sur les Mac Intel, macOS 11 ou plus récent
+recommandé. Le jeu tourne avec Ruffle, un lecteur Flash moderne, corrigé pour EXio.

@@ -1,0 +1,18 @@
+[package]
+name = "exio-launcher"
+version = "0.1.0"
+edition = "2021"
+description = "Launcher EXio Retro pour macOS (et Windows pour les essais) : met a jour le client et le lance dans Ruffle"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "native-tls", "gzip"] }
+serde_json = "1"
+md-5 = "0.10"
+dirs = "6"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

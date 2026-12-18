@@ -1,0 +1,324 @@
+diff --git a/core/src/avm1/globals/movie_clip.rs b/core/src/avm1/globals/movie_clip.rs
+--- a/core/src/avm1/globals/movie_clip.rs
++++ b/core/src/avm1/globals/movie_clip.rs
+@@ -786,12 +786,33 @@
+         return Ok(Value::Undefined);
+     }
+ 
+-    if let Some(new_clip) = activation
++    let mut found = activation
+         .context
+         .library
+         .library_for_movie(movie_clip.movie())
+-        .and_then(|l| l.instantiate_by_export_name(&export_name, activation.gc()))
+-    {
++        .and_then(|l| l.instantiate_by_export_name(&export_name, activation.gc()));
++
++    // A clip from a shared library (loaded through `ImportAssets`) can attach
++    // symbols of the movie that uses it: look in the movies of its ancestors.
++    if found.is_none() {
++        let mut tried = vec![movie_clip.movie()];
++        let mut ancestor = movie_clip.parent();
++        while let Some(object) = ancestor {
++            let movie = object.movie();
++            if !tried.contains(&movie) {
++                tried.push(movie);
++                if let Some(library) = activation.context.library.library_for_movie(movie)
++                    && library.character_by_export_name(&export_name).is_some()
++                {
++                    found = library.instantiate_by_export_name(&export_name, activation.gc());
++                    break;
++                }
++            }
++            ancestor = object.parent();
++        }
++    }
++
++    if let Some(new_clip) = found {
+         new_clip.set_placed_by_avm1_script(true);
+         // Set name and attach to parent.
+         new_clip.set_name(activation.gc(), new_instance_name);
+diff --git a/core/src/display_object/movie_clip.rs b/core/src/display_object/movie_clip.rs
+--- a/core/src/display_object/movie_clip.rs
++++ b/core/src/display_object/movie_clip.rs
+@@ -589,11 +589,21 @@
+                 TagCode::DefineBinaryData => shared.define_binary_data(context, reader),
+                 TagCode::ImportAssets => {
+                     self.import_assets(context, reader, chunk_limit, 1)?;
+-                    return Ok(ControlFlow::Exit);
++                    // Only stop when the import is being loaded: an already loaded
++                    // shared library is used at once, and nothing would resume us.
++                    if progress.awaiting_import.get() {
++                        return Ok(ControlFlow::Exit);
++                    }
++                    Ok(())
+                 }
+                 TagCode::ImportAssets2 => {
+                     self.import_assets(context, reader, chunk_limit, 2)?;
+-                    return Ok(ControlFlow::Exit);
++                    // Only stop when the import is being loaded: an already loaded
++                    // shared library is used at once, and nothing would resume us.
++                    if progress.awaiting_import.get() {
++                        return Ok(ControlFlow::Exit);
++                    }
++                    Ok(())
+                 }
+                 TagCode::DoAbc | TagCode::DoAbc2 => shared.preload_bytecode_tag(tag_code, reader),
+                 TagCode::SymbolClass => shared.preload_symbol_class(reader),
+@@ -623,7 +633,9 @@
+                 || !result.unwrap_or_default()
+                 || reader.get_ref().is_empty());
+ 
+-        shared.import_exports_of_importer(context);
++        // Not done any more: an imported movie is shared by all the movies that
++        // import it, so it must not hold the symbols of one of them. `attachMovie`
++        // looks in the movies of the clip's ancestors instead.
+ 
+         if is_finished {
+             if progress.cur_preload_frame.get() == 1 {
+@@ -640,6 +652,34 @@
+         }
+ 
+         is_finished
++    }
++
++    /// The movie that imported this one through `ImportAssets`, if any.
++    pub fn importer_movie(self) -> Option<MovieClip<'gc>> {
++        self.0.shared.get().importer_movie
++    }
++
++    /// Called when an `ImportAssets` of `importer` has been fully processed.
++    ///
++    /// If `importer` was itself loaded through `ImportAssets`, nothing else will
++    /// resume its preloading, so it is continued here (it may contain further
++    /// imports). Once it is fully preloaded, its own importer is released in turn.
++    pub fn complete_import(context: &mut UpdateContext<'gc>, importer: MovieClip<'gc>) {
++        let mut importer = importer;
++        loop {
++            importer.finish_importing();
++            let Some(next) = importer.importer_movie() else {
++                return;
++            };
++            let mut execution_limit = ExecutionLimit::none();
++            if !importer.preload(context, &mut execution_limit) {
++                // Waiting for another import of `importer`: its completion resumes us.
++                return;
++            }
++            // `importer` was itself imported, and is now fully loaded.
++            context.library.register_imported_movie(importer.movie());
++            importer = next;
++        }
+     }
+ 
+     pub fn finish_importing(self) {
+@@ -810,6 +850,44 @@
+             tracing::debug!("Importing asset: {} (ID: {})", name, id);
+ 
+             library.register_import(name, id);
++        }
++
++        // Flash Player loads a shared library only once: reuse it if it is already loaded.
++        let full_url = context
++            .navigator
++            .resolve_url(&asset_url)
++            .map(|u| u.to_string())
++            .unwrap_or_else(|_| asset_url.to_string());
++        if let Some(cached) = context.library.imported_movie(&full_url) {
++            let exports = context
++                .library
++                .library_for_movie(cached)
++                .map(|l| l.all_exports())
++                .unwrap_or_default();
++            for (name, id, character) in exports {
++                let own_library = context.library.library_for_movie_mut(self.movie());
++                if let Some(own_id) = own_library.character_id_by_import_name(&name)
++                    && !own_library.contains_character(own_id)
++                {
++                    own_library.register_character(own_id, character);
++                    MovieClipShared::register_export(context, own_id, name, self.movie());
++                }
++                let mut target = Some(self);
++                let mut depth = 0;
++                while let Some(clip) = target {
++                    depth += 1;
++                    if depth > 16 {
++                        break;
++                    }
++                    context
++                        .library
++                        .library_for_movie_mut(clip.movie())
++                        .register_inherited_export(name, id, character);
++                    target = clip.importer_movie();
++                }
++            }
++            tracing::debug!("Reusing already imported movie {full_url}");
++            return Ok(());
+         }
+ 
+         let request = Request::get(asset_url);
+@@ -3987,6 +4065,7 @@
+     }
+ 
+     #[inline]
++    #[allow(dead_code)]
+     fn import_exports_of_importer(&self, context: &mut UpdateContext<'gc>) {
+         let Some(importer_library) = self
+             .importer_movie
+@@ -4083,6 +4162,23 @@
+                             export.id
+                         );
+                     }
++                }
++
++                // Flash Player makes every export of an imported movie reachable from
++                // the importer (and from the importer's own importers), not only the
++                // names listed in its `ImportAssets` tag.
++                let mut importer = self.importer_movie;
++                let mut depth = 0;
++                while let Some(importer_clip) = importer {
++                    depth += 1;
++                    if depth > 16 {
++                        break;
++                    }
++                    context
++                        .library
++                        .library_for_movie_mut(importer_clip.movie())
++                        .register_inherited_export(name, export.id, character);
++                    importer = importer_clip.0.shared.get().importer_movie;
+                 }
+             } else {
+                 tracing::error!(
+diff --git a/core/src/library.rs b/core/src/library.rs
+--- a/core/src/library.rs
++++ b/core/src/library.rs
+@@ -95,6 +95,10 @@
+     characters: HashMap<CharacterId, Character<'gc>>,
+     export_characters: Avm1PropertyMap<'gc, CharacterId>,
+     imported_assets: HashMap<AvmString<'gc>, CharacterId>,
++    /// Exports of movies loaded through `ImportAssets` (directly or through a chain of
++    /// imports) that were not explicitly named by this movie. Flash Player lets
++    /// `attachMovie` reach them, so they are used as a fallback for export lookups.
++    inherited_exports: HashMap<AvmString<'gc>, (CharacterId, Character<'gc>)>,
+     jpeg_tables: Option<SwfSlice>,
+     fonts: FontMap<'gc>,
+     avm2_domain: Option<Avm2Domain<'gc>>,
+@@ -106,6 +110,7 @@
+             swf,
+             characters: HashMap::new(),
+             imported_assets: HashMap::new(),
++            inherited_exports: HashMap::new(),
+             export_characters: Avm1PropertyMap::new(),
+             jpeg_tables: None,
+             fonts: Default::default(),
+@@ -190,7 +195,38 @@
+         {
+             return Some((*id, *character));
+         }
+-        None
++        self.inherited_exports.get(name).copied()
++    }
++
++    /// Every export reachable from this movie: its own, then those inherited
++    /// from the movies it imports.
++    pub fn all_exports(&self) -> Vec<(AvmString<'gc>, CharacterId, Character<'gc>)> {
++        let mut result = Vec::new();
++        for (name, id) in self.export_characters.iter() {
++            if let Some(character) = self.characters.get(id) {
++                result.push((name, *id, *character));
++            }
++        }
++        for (name, (id, character)) in self.inherited_exports.iter() {
++            result.push((*name, *id, *character));
++        }
++        result
++    }
++
++    /// Makes an export of an imported movie reachable from this movie, unless
++    /// this movie already has an export with that name.
++    pub fn register_inherited_export(
++        &mut self,
++        export_name: AvmString<'gc>,
++        id: CharacterId,
++        character: Character<'gc>,
++    ) {
++        if self.export_characters.get(&export_name, false).is_some() {
++            return;
++        }
++        self.inherited_exports
++            .entry(export_name)
++            .or_insert((id, character));
+     }
+ 
+     pub fn character_id_by_import_name(&self, name: &WStr) -> Option<CharacterId> {
+@@ -430,11 +466,16 @@
+     /// A list of the symbols associated with specific AVM2 constructor
+     /// prototypes.
+     avm2_class_registry: Avm2ClassRegistry<'gc>,
++
++    /// Movies fully loaded through `ImportAssets`, by URL. Flash Player loads a
++    /// shared library only once; later imports of the same URL reuse it.
++    imported_movies: HashMap<String, SwfMovie<'gc>>,
+ }
+ 
+ impl<'gc> Library<'gc> {
+     pub fn empty() -> Self {
+         Self {
++            imported_movies: HashMap::new(),
+             movie_libraries: MovieLibraries::new(),
+             device_fonts: Default::default(),
+             global_fonts: Default::default(),
+@@ -456,6 +497,19 @@
+ 
+     pub fn known_movies(&self) -> impl Iterator<Item = SwfMovie<'gc>> {
+         self.movie_libraries.known_movies()
++    }
++
++    /// A movie already fully loaded through `ImportAssets` from this URL.
++    pub fn imported_movie(&self, url: &str) -> Option<SwfMovie<'gc>> {
++        self.imported_movies.get(url).copied()
++    }
++
++    /// Remembers a movie fully loaded through `ImportAssets`, so that later
++    /// imports of the same URL reuse it instead of loading it again.
++    pub fn register_imported_movie(&mut self, movie: SwfMovie<'gc>) {
++        self.imported_movies
++            .entry(movie.url().to_string())
++            .or_insert(movie);
+     }
+ 
+     /// Returns the default Font implementations behind the built in names (ie `_sans`)
+diff --git a/core/src/loader.rs b/core/src/loader.rs
+--- a/core/src/loader.rs
++++ b/core/src/loader.rs
+@@ -361,6 +361,7 @@
+ 
+                     player.lock().unwrap().mutate_with_update_context(|uc| {
+                         let importer_movie = importer_movie.fetch(uc);
++                        let mut fully_preloaded = true;
+ 
+                         if matches!(content_type, ContentType::Swf) {
+                             let movie = SwfMovieData::from_data(
+@@ -388,6 +389,12 @@
+                                 url,
+                                 res
+                             );
++                            // An imported movie can itself import other movies: it is then
++                            // not fully preloaded yet, and its importer must keep waiting.
++                            fully_preloaded = res;
++                            if res {
++                                uc.library.register_imported_movie(clip.movie());
++                            }
+                         } else {
+                             tracing::warn!(
+                                 "Unsupported content type for ImportAssets: {:?}",
+@@ -395,7 +402,9 @@
+                             );
+                         }
+ 
+-                        importer_movie.finish_importing();
++                        if fully_preloaded {
++                            MovieClip::complete_import(uc, importer_movie);
++                        }
+                     });
+                     Ok(())
+                 }

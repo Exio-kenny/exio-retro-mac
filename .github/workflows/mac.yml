@@ -1,0 +1,111 @@
+# Fabrique « EXio Retro.app » pour Mac (puces Apple et Intel) sur les Mac de GitHub.
+# Lancement : onglet Actions > EXio Mac > Run workflow (ou en poussant une etiquette v*).
+# Resultat : un fichier EXio-Retro-mac.dmg dans les « Artifacts » de l'execution
+# (et dans une « Release » quand on pousse une etiquette).
+name: EXio Mac
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+env:
+  # Version de Ruffle sur laquelle le correctif ruffle-exio.patch a ete fait et teste.
+  RUFFLE_TAG: nightly-2026-12-17
+
+jobs:
+  compiler:
+    name: Compiler (${{ matrix.target }})
+    runs-on: macos-latest
+    strategy:
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            MACOSX_DEPLOYMENT_TARGET: "11.0"
+          - target: x86_64-apple-darwin
+            MACOSX_DEPLOYMENT_TARGET: "10.13"
+    env:
+      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.MACOSX_DEPLOYMENT_TARGET }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Source de Ruffle + correctif EXio
+        run: |
+          curl -fsSL "https://github.com/ruffle-rs/ruffle/archive/refs/tags/${RUFFLE_TAG}.tar.gz" | tar xz
+          mv "ruffle-${RUFFLE_TAG}" ruffle
+          cd ruffle
+          patch -p1 --forward --fuzz=0 < ../ruffle-exio.patch
+
+      - name: Compiler Ruffle
+        working-directory: ruffle
+        run: cargo build --locked --release --package ruffle_desktop --target ${{ matrix.target }}
+
+      - name: Compiler le launcher
+        working-directory: launcher
+        run: cargo build --locked --release --target ${{ matrix.target }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.target }}
+          path: |
+            ruffle/target/${{ matrix.target }}/release/ruffle_desktop
+            launcher/target/${{ matrix.target }}/release/exio-launcher
+
+  emballer:
+    name: Fabriquer EXio Retro.app
+    needs: compiler
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: bin
+
+      - name: Binaires universels (Apple + Intel)
+        run: |
+          find bin -type f
+          A=bin/bin-aarch64-apple-darwin; X=bin/bin-x86_64-apple-darwin
+          mkdir -p app
+          lipo -create -output app/ruffle "$(find $A -name ruffle_desktop)" "$(find $X -name ruffle_desktop)"
+          lipo -create -output app/exio-launcher "$(find $A -name exio-launcher)" "$(find $X -name exio-launcher)"
+          chmod +x app/ruffle app/exio-launcher
+          lipo -info app/ruffle app/exio-launcher
+
+      - name: Paquet .app
+        run: |
+          APP="dist/EXio Retro.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp assets/Info.plist "$APP/Contents/Info.plist"
+          mv app/exio-launcher app/ruffle "$APP/Contents/MacOS/"
+          # Icone : exio.png (256 px) -> exio.icns
+          mkdir exio.iconset
+          for s in 16 32 128 256; do
+            sips -z $s $s assets/exio.png --out exio.iconset/icon_${s}x${s}.png
+            d=$((s*2)); sips -z $d $d assets/exio.png --out exio.iconset/icon_${s}x${s}@2x.png
+          done
+          iconutil -c icns exio.iconset -o "$APP/Contents/Resources/exio.icns"
+          # Signature « ad hoc » (gratuite) : obligatoire pour lancer un programme sur puce Apple.
+          codesign --force --deep -s - "$APP"
+          codesign --verify --verbose "$APP"
+          cp LISEZ-MOI-MAC.txt dist/
+          ln -s /Applications dist/Applications
+          hdiutil create -volname "EXio Retro" -srcfolder dist -ov -format UDZO EXio-Retro-mac.dmg
+          shasum -a 256 EXio-Retro-mac.dmg
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EXio-Retro-mac
+          path: EXio-Retro-mac.dmg
+
+      - name: Release (etiquette v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: gh release create "${GITHUB_REF_NAME}" EXio-Retro-mac.dmg --title "EXio Retro Mac ${GITHUB_REF_NAME}" --notes-file LISEZ-MOI-MAC.txt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

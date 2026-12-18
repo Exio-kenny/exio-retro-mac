@@ -1,0 +1,16 @@
+# Test rapide : quelles machines de GitHub acceptent de travailler pour ce depot ?
+name: Test machines
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15-intel, macos-15, macos-latest, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - run: uname -a; sw_vers || true

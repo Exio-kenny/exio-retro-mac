@@ -16,7 +16,7 @@ env:
 jobs:
   compiler:
     name: Compiler (${{ matrix.target }})
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     strategy:
       matrix:
         include:
@@ -58,7 +58,7 @@ jobs:
   emballer:
     name: Fabriquer EXio Retro.app
     needs: compiler
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     permissions:
       contents: write
     steps:

@@ -1,7 +1,87 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 53ec4b7..0701c39 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3000,6 +3000,15 @@ version = "0.2.16"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
+ 
++[[package]]
++name = "libmimalloc-sys"
++version = "0.1.49"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
++dependencies = [
++ "cc",
++]
++
+ [[package]]
+ name = "libredox"
+ version = "0.1.10"
+@@ -3246,6 +3255,15 @@ dependencies = [
+  "autocfg",
+ ]
+ 
++[[package]]
++name = "mimalloc"
++version = "0.1.52"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
++dependencies = [
++ "libmimalloc-sys",
++]
++
+ [[package]]
+ name = "mime"
+ version = "0.3.18"
+@@ -4851,6 +4869,7 @@ dependencies = [
+  "image",
+  "indexmap",
+  "itertools",
++ "itoa",
+  "linkme",
+  "lzma-rs",
+  "memchr",
+@@ -4912,6 +4931,7 @@ dependencies = [
+  "gilrs",
+  "image",
+  "memmap2",
++ "mimalloc",
+  "os_info",
+  "rand",
+  "rfd",
+diff --git a/core/Cargo.toml b/core/Cargo.toml
+index df15786..15b7b76 100644
+--- a/core/Cargo.toml
++++ b/core/Cargo.toml
+@@ -37,6 +37,7 @@ hashbrown = { workspace = true }
+ id3 = "1.17.0"
+ image = { workspace = true, features = ["png", "jpeg"] }
+ indexmap = { workspace = true }
++itoa = "1.0"
+ itertools = "0.15.0"
+ linkme = { version = "0.3", optional = true }
+ lzma-rs = { workspace = true, optional = true }
+diff --git a/core/src/avm1/globals/array.rs b/core/src/avm1/globals/array.rs
+index 0b8ecf5..eb94fc9 100644
+--- a/core/src/avm1/globals/array.rs
++++ b/core/src/avm1/globals/array.rs
+@@ -310,6 +310,10 @@ pub fn shift<'gc>(
+ 
+     let first = this.get_element(activation, 0);
+ 
++    if this.shift_plain_array(activation, length) {
++        return Ok(first);
++    }
++
+     for i in 1..length {
+         let element = this.get_element(activation, i);
+         this.delete_element(activation, i - 1);
 diff --git a/core/src/avm1/globals/movie_clip.rs b/core/src/avm1/globals/movie_clip.rs
+index 3c8551a..8ecb533 100644
 --- a/core/src/avm1/globals/movie_clip.rs
 +++ b/core/src/avm1/globals/movie_clip.rs
-@@ -786,12 +786,33 @@
+@@ -786,12 +786,39 @@ fn attach_movie<'gc>(
          return Ok(Value::Undefined);
      }
  
@@ -11,12 +91,17 @@ diff --git a/core/src/avm1/globals/movie_clip.rs b/core/src/avm1/globals/movie_c
          .library
          .library_for_movie(movie_clip.movie())
 -        .and_then(|l| l.instantiate_by_export_name(&export_name, activation.gc()))
--    {
 +        .and_then(|l| l.instantiate_by_export_name(&export_name, activation.gc()));
 +
 +    // A clip from a shared library (loaded through `ImportAssets`) can attach
 +    // symbols of the movie that uses it: look in the movies of its ancestors.
-+    if found.is_none() {
++    // Movies loaded by `loadMovie` or `MovieClipLoader` can't.
++    if found.is_none()
++        && activation
++            .context
++            .library
++            .is_imported_movie(movie_clip.movie())
+     {
 +        let mut tried = vec![movie_clip.movie()];
 +        let mut ancestor = movie_clip.parent();
 +        while let Some(object) = ancestor {
@@ -38,10 +123,313 @@ diff --git a/core/src/avm1/globals/movie_clip.rs b/core/src/avm1/globals/movie_c
          new_clip.set_placed_by_avm1_script(true);
          // Set name and attach to parent.
          new_clip.set_name(activation.gc(), new_instance_name);
+diff --git a/core/src/avm1/globals/shared_object.rs b/core/src/avm1/globals/shared_object.rs
+index 9f821c1..35ec204 100644
+--- a/core/src/avm1/globals/shared_object.rs
++++ b/core/src/avm1/globals/shared_object.rs
+@@ -310,7 +310,6 @@ pub(crate) fn flush<'gc>(
+         .get(istr!("data"), activation)?
+         .coerce_to_object_or_bare(activation)?;
+     let (mut lso, deferred_error) = new_lso(activation, &name, data);
+-    flash_lso::write::write_to_bytes(&mut lso).unwrap_or_default();
+     // Flash does not write empty LSOs to disk
+     let result = if lso.body.is_empty() {
+         Ok(true.into())
+diff --git a/core/src/avm1/object/script_object.rs b/core/src/avm1/object/script_object.rs
+index 113de04..d74eded 100644
+--- a/core/src/avm1/object/script_object.rs
++++ b/core/src/avm1/object/script_object.rs
+@@ -8,7 +8,7 @@ use crate::avm1::{ObjectPtr, Value};
+ use crate::context::UpdateContext;
+ use crate::display_object::{DisplayObject, TDisplayObject as _};
+ use crate::ecma_conversions::f64_to_wrapping_i32;
+-use crate::string::{AvmString, StringContext};
++use crate::string::{AvmString, StringContext, WStr};
+ use core::{fmt, mem};
+ use gc_arena::lock::RefLock;
+ use gc_arena::{Collect, DynamicRoot, Gc, GcWeak, Mutation, Rootable};
+@@ -179,6 +179,38 @@ impl<'gc> Object<'gc> {
+             .map(|property| property.data())
+     }
+ 
++    /// Returns whether this object itself has any of the given properties, ignoring its
++    /// prototype chain.
++    pub fn has_any_own_property(
++        self,
++        activation: &Activation<'_, 'gc>,
++        names: &[crate::avm1::property_map::HashedName],
++    ) -> bool {
++        self.0
++            .borrow()
++            .properties
++            .contains_any(names, activation.is_case_sensitive())
++    }
++
++    /// `Array.shift` for plain arrays, without deleting and redefining every element.
++    /// Returns `false`, without changing anything, if the general algorithm must be used.
++    pub fn shift_plain_array(self, activation: &mut Activation<'_, 'gc>, length: i32) -> bool {
++        if length <= 0 || !self.is_native_array() {
++            return false;
++        }
++        let shifted = self
++            .0
++            .borrow_mut(activation.gc())
++            .properties
++            .shift_dense_array(length as usize, |p| {
++                !p.is_virtual() && p.attributes().is_empty()
++            });
++        if shifted {
++            let _ = self.set_data(istr!("length"), (length - 1).into(), activation);
++        }
++        shifted
++    }
++
+     /// Sets a data property on this object, ignoring attributes.
+     ///
+     /// Doesn't look up the prototype chain and ignores virtual properties, but still might
+@@ -724,7 +756,7 @@ impl<'gc> Object<'gc> {
+     /// The proto is another object used to resolve methods across a class of
+     /// multiple objects. It should also be accessible as `__proto__` from
+     /// `get`.
+-    pub(super) fn proto(self, activation: &mut Activation<'_, 'gc>) -> Value<'gc> {
++    pub(crate) fn proto(self, activation: &mut Activation<'_, 'gc>) -> Value<'gc> {
+         if let Some(zuper) = self.as_super_object() {
+             return zuper.proto(activation);
+         }
+@@ -1034,8 +1066,12 @@ impl<'gc> Object<'gc> {
+             return false;
+         }
+ 
+-        let index_str = AvmString::new_utf8(activation.gc(), index.to_string());
+-        self.has_own_property(activation, index_str)
++        let mut buffer = itoa::Buffer::new();
++        let index_str = WStr::from_units(buffer.format(index).as_bytes());
++        self.0
++            .borrow()
++            .properties
++            .contains_key(index_str, activation.is_case_sensitive())
+     }
+ 
+     /// Gets a property of this object, as if it were an array.
+@@ -1045,8 +1081,14 @@ impl<'gc> Object<'gc> {
+             return Value::Undefined;
+         }
+ 
+-        let index_str = AvmString::new_utf8(activation.gc(), index.to_string());
+-        self.get_data(index_str, activation)
++        // Avoid allocating a garbage-collected string for each access.
++        let mut buffer = itoa::Buffer::new();
++        let index_str = WStr::from_units(buffer.format(index).as_bytes());
++        self.0
++            .borrow()
++            .properties
++            .get(index_str, activation.is_case_sensitive())
++            .map(|property| property.data())
+             .unwrap_or(Value::Undefined)
+     }
+ 
+@@ -1069,6 +1111,18 @@ impl<'gc> Object<'gc> {
+             _ => (),
+         }
+ 
++        let mut buffer = itoa::Buffer::new();
++        let index_str = WStr::from_units(buffer.format(index).as_bytes());
++        if let Some(property) = self
++            .0
++            .borrow_mut(activation.gc())
++            .properties
++            .get_mut(index_str, activation.is_case_sensitive())
++        {
++            property.set_data(value);
++            return Ok(());
++        }
++
+         let index_str = AvmString::new_utf8(activation.gc(), index.to_string());
+         self.set_data(index_str, value, activation)
+     }
+diff --git a/core/src/avm1/property_map.rs b/core/src/avm1/property_map.rs
+index ac82a43..360849d 100644
+--- a/core/src/avm1/property_map.rs
++++ b/core/src/avm1/property_map.rs
+@@ -7,8 +7,9 @@
+ use crate::string::{AvmString, WStr, utils as string_utils};
+ use fnv::FnvBuildHasher;
+ use gc_arena::Collect;
++use indexmap::map::raw_entry_v1::RawEntryApiV1;
+ use indexmap::{Equivalent, IndexMap};
+-use std::hash::{Hash, Hasher};
++use std::hash::{BuildHasher, Hash, Hasher};
+ 
+ type FnvIndexMap<K, V> = IndexMap<K, V, FnvBuildHasher>;
+ 
+@@ -17,11 +18,82 @@ type FnvIndexMap<K, V> = IndexMap<K, V, FnvBuildHasher>;
+ #[collect(no_drop)]
+ pub struct PropertyMap<'gc, V>(FnvIndexMap<PropertyName<'gc>, V>);
+ 
++/// A property name with its hash computed in advance, for names looked up very often.
++pub struct HashedName {
++    name: &'static WStr,
++    hash: u64,
++}
++
++impl HashedName {
++    pub fn new(name: &'static [u8]) -> Self {
++        let name = WStr::from_units(name);
++        Self {
++            name,
++            hash: FnvBuildHasher::default().hash_one(CaseInsensitive(name)),
++        }
++    }
++
++    pub fn name(&self) -> &'static WStr {
++        self.name
++    }
++}
++
+ impl<'gc, V> PropertyMap<'gc, V> {
+     pub fn new() -> Self {
+         Self(FnvIndexMap::default())
+     }
+ 
++    /// Returns whether the map contains any of the given names.
++    pub fn contains_any(&self, names: &[HashedName], case_sensitive: bool) -> bool {
++        !self.0.is_empty()
++            && names.iter().any(|name| {
++                self.0
++                    .raw_entry_v1()
++                    .index_from_hash(name.hash, |key| {
++                        if case_sensitive {
++                            CaseSensitive(name.name).equivalent(key)
++                        } else {
++                            CaseInsensitive(name.name).equivalent(key)
++                        }
++                    })
++                    .is_some()
++            })
++    }
++
++    /// Returns the position of the property named `0` if the last `length` properties of
++    /// this map are exactly `0`, `1`, ..., `length - 1`, in this order.
++    fn dense_array_start(&self, length: usize) -> Option<usize> {
++        let start = self.0.len().checked_sub(length)?;
++        let mut buffer = itoa::Buffer::new();
++        (0..length)
++            .all(|i| {
++                let expected = buffer.format(i).as_bytes();
++                self.0
++                    .get_index(start + i)
++                    .is_some_and(|(key, _)| key.0.as_wstr() == WStr::from_units(expected))
++            })
++            .then_some(start)
++    }
++
++    /// Moves every value of a dense array (see [`Self::dense_array_start`]) down by one index
++    /// and removes the last property. Returns `false`, without changing anything, if the array
++    /// isn't dense or if any property isn't `movable`.
++    pub fn shift_dense_array(&mut self, length: usize, movable: impl Fn(&V) -> bool) -> bool {
++        let Some(start) = self.dense_array_start(length) else {
++            return false;
++        };
++        if length == 0 || !self.0.values().skip(start).all(movable) {
++            return false;
++        }
++        for i in start..start + length - 1 {
++            if let Ok([(_, a), (_, b)]) = self.0.get_disjoint_indices_mut([i, i + 1]) {
++                std::mem::swap(a, b);
++            }
++        }
++        self.0.pop();
++        true
++    }
++
+     /// Returns the number of stored properties.
+     pub fn len(&self) -> usize {
+         self.0.len()
+diff --git a/core/src/avm1/runtime.rs b/core/src/avm1/runtime.rs
+index 8a5fec0..ffd71d7 100644
+--- a/core/src/avm1/runtime.rs
++++ b/core/src/avm1/runtime.rs
+@@ -108,6 +108,14 @@ pub struct Avm1<'gc> {
+     /// class have already been defined on, see
+     /// `avm1::property_decl::define_lazy_proto_properties`.
+     lazy_initialized_prototypes: Vec<ObjectWeak<'gc>>,
++
++    /// Whether a display object was queued for removal since the last `remove_pending`.
++    has_pending_removals: bool,
++
++    /// Whether the prototypes met during the current mouse pick have mouse handlers, by
++    /// address. Must be cleared whenever a script may have run.
++    #[collect(require_static)]
++    pub(crate) button_prototypes: fnv::FnvHashMap<usize, bool>,
+ }
+ 
+ impl<'gc> Avm1<'gc> {
+@@ -129,6 +137,8 @@ impl<'gc> Avm1<'gc> {
+ 
+             use_new_invalid_bounds_value: false,
+             lazy_initialized_prototypes: Vec::new(),
++            has_pending_removals: false,
++            button_prototypes: Default::default(),
+         }
+     }
+ 
+@@ -462,9 +472,18 @@ impl<'gc> Avm1<'gc> {
+         }
+     }
+ 
++    pub fn set_has_pending_removals(&mut self) {
++        self.has_pending_removals = true;
++    }
++
+     /// Remove all display objects pending removal
+     /// See [`find_display_objects_pending_removal`] for details
+     fn remove_pending(context: &mut UpdateContext<'gc>) {
++        // Walking the whole display tree is expensive, don't do it for nothing.
++        if !std::mem::take(&mut context.avm1.has_pending_removals) {
++            return;
++        }
++
+         // Storage for objects to remove
+         // Have to do this in two passes to avoid borrow-mut while already borrowed
+         let mut out = Vec::new();
+diff --git a/core/src/avm1.rs b/core/src/avm1.rs
+index 9342f2b..084995f 100644
+--- a/core/src/avm1.rs
++++ b/core/src/avm1.rs
+@@ -36,7 +36,7 @@ pub use globals::context_menu::make_context_menu_state;
+ pub use globals::sound::start as start_sound;
+ pub use object::{NativeObject, Object, ObjectHandle, ObjectPtr};
+ pub use property::Attribute;
+-pub use property_map::PropertyMap;
++pub use property_map::{HashedName, PropertyMap};
+ use ruffle_common::avm_string::AvmString;
+ use ruffle_wstr::WStr;
+ pub use runtime::Avm1;
+diff --git a/core/src/display_object/container.rs b/core/src/display_object/container.rs
+index dcd0578..24e7b56 100644
+--- a/core/src/display_object/container.rs
++++ b/core/src/display_object/container.rs
+@@ -1103,6 +1103,7 @@ impl<'gc> ChildContainer<'gc> {
+         // Note that the depth returned by AS will be offset by the `AVM_DEPTH_BIAS`, so this is really `-(cur_depth+1+AVM_DEPTH_BIAS)`
+         child.set_depth(-cur_depth - 1);
+         child.set_avm1_pending_removal(true);
++        context.avm1.set_has_pending_removals();
+ 
+         if let Some(mc) = child.as_movie_clip() {
+             // Clip events should still fire
 diff --git a/core/src/display_object/movie_clip.rs b/core/src/display_object/movie_clip.rs
+index 87da280..77176fe 100644
 --- a/core/src/display_object/movie_clip.rs
 +++ b/core/src/display_object/movie_clip.rs
-@@ -589,11 +589,21 @@
+@@ -3,6 +3,7 @@ use crate::avm1::ActivationIdentifier as Avm1ActivationIdentifier;
+ use crate::avm1::Avm1;
+ use crate::avm1::ExecutionReason as Avm1ExecutionReason;
+ use crate::avm1::globals::AVM_DEPTH_BIAS;
++use crate::avm1::HashedName;
+ use crate::avm1::{Activation as Avm1Activation, ActivationIdentifier};
+ use crate::avm1::{NativeObject as Avm1NativeObject, Object as Avm1Object};
+ use crate::avm2::Activation as Avm2Activation;
+@@ -589,11 +590,21 @@ impl<'gc> MovieClip<'gc> {
                  TagCode::DefineBinaryData => shared.define_binary_data(context, reader),
                  TagCode::ImportAssets => {
                      self.import_assets(context, reader, chunk_limit, 1)?;
@@ -65,7 +453,7 @@ diff --git a/core/src/display_object/movie_clip.rs b/core/src/display_object/mov
                  }
                  TagCode::DoAbc | TagCode::DoAbc2 => shared.preload_bytecode_tag(tag_code, reader),
                  TagCode::SymbolClass => shared.preload_symbol_class(reader),
-@@ -623,7 +633,9 @@
+@@ -623,7 +634,9 @@ impl<'gc> MovieClip<'gc> {
                  || !result.unwrap_or_default()
                  || reader.get_ref().is_empty());
  
@@ -76,12 +464,10 @@ diff --git a/core/src/display_object/movie_clip.rs b/core/src/display_object/mov
  
          if is_finished {
              if progress.cur_preload_frame.get() == 1 {
-@@ -640,6 +652,34 @@
-         }
- 
+@@ -642,6 +655,75 @@ impl<'gc> MovieClip<'gc> {
          is_finished
-+    }
-+
+     }
+ 
 +    /// The movie that imported this one through `ImportAssets`, if any.
 +    pub fn importer_movie(self) -> Option<MovieClip<'gc>> {
 +        self.0.shared.get().importer_movie
@@ -105,18 +491,59 @@ diff --git a/core/src/display_object/movie_clip.rs b/core/src/display_object/mov
 +                return;
 +            }
 +            // `importer` was itself imported, and is now fully loaded.
-+            context.library.register_imported_movie(importer.movie());
++            Self::imported_movie_ready(context, importer.movie());
 +            importer = next;
 +        }
-     }
- 
-     pub fn finish_importing(self) {
-@@ -810,6 +850,44 @@
-             tracing::debug!("Importing asset: {} (ID: {})", name, id);
- 
-             library.register_import(name, id);
-+        }
++    }
 +
++    /// Called when a movie loaded through `ImportAssets` is complete: makes it available to
++    /// the later imports, and to those which were waiting for it.
++    pub fn imported_movie_ready(context: &mut UpdateContext<'gc>, movie: SwfMovie<'gc>) {
++        context.library.register_imported_movie(movie);
++        for importer in context.library.take_import_waiters(movie.url()) {
++            importer.reuse_imported_movie(context, movie);
++            Self::complete_import(context, importer);
++        }
++    }
++
++    /// Makes the exports of an already imported movie available to this movie.
++    fn reuse_imported_movie(self, context: &mut UpdateContext<'gc>, cached: SwfMovie<'gc>) {
++        let exports = context
++            .library
++            .library_for_movie(cached)
++            .map(|l| l.all_exports())
++            .unwrap_or_default();
++        for (name, id, character) in exports {
++            let own_library = context.library.library_for_movie_mut(self.movie());
++            if let Some(own_id) = own_library.character_id_by_import_name(&name)
++                && !own_library.contains_character(own_id)
++            {
++                own_library.register_character(own_id, character);
++                MovieClipShared::register_export(context, own_id, name, self.movie());
++            }
++            let mut target = Some(self);
++            let mut depth = 0;
++            while let Some(clip) = target {
++                depth += 1;
++                if depth > 16 {
++                    break;
++                }
++                context
++                    .library
++                    .library_for_movie_mut(clip.movie())
++                    .register_inherited_export(name, id, character);
++                target = clip.importer_movie();
++            }
++        }
++    }
++
+     pub fn finish_importing(self) {
+         self.0
+             .shared
+@@ -812,9 +894,39 @@ impl<'gc> MovieClip<'gc> {
+             library.register_import(name, id);
+         }
+ 
 +        // Flash Player loads a shared library only once: reuse it if it is already loaded.
 +        let full_url = context
 +            .navigator
@@ -124,39 +551,126 @@ diff --git a/core/src/display_object/movie_clip.rs b/core/src/display_object/mov
 +            .map(|u| u.to_string())
 +            .unwrap_or_else(|_| asset_url.to_string());
 +        if let Some(cached) = context.library.imported_movie(&full_url) {
-+            let exports = context
-+                .library
-+                .library_for_movie(cached)
-+                .map(|l| l.all_exports())
-+                .unwrap_or_default();
-+            for (name, id, character) in exports {
-+                let own_library = context.library.library_for_movie_mut(self.movie());
-+                if let Some(own_id) = own_library.character_id_by_import_name(&name)
-+                    && !own_library.contains_character(own_id)
-+                {
-+                    own_library.register_character(own_id, character);
-+                    MovieClipShared::register_export(context, own_id, name, self.movie());
-+                }
-+                let mut target = Some(self);
-+                let mut depth = 0;
-+                while let Some(clip) = target {
-+                    depth += 1;
-+                    if depth > 16 {
-+                        break;
-+                    }
-+                    context
-+                        .library
-+                        .library_for_movie_mut(clip.movie())
-+                        .register_inherited_export(name, id, character);
-+                    target = clip.importer_movie();
-+                }
-+            }
++            self.reuse_imported_movie(context, cached);
 +            tracing::debug!("Reusing already imported movie {full_url}");
 +            return Ok(());
-         }
- 
++        }
++
++        // It may be loading right now for another movie: wait for it instead of loading it
++        // twice, unless it is (indirectly) importing this very movie.
++        let mut ancestor = Some(self);
++        let mut is_cyclic = false;
++        while let Some(clip) = ancestor {
++            is_cyclic |= clip.movie().url() == full_url;
++            ancestor = clip.importer_movie();
++        }
++        if !is_cyclic && context.library.wait_for_import(&full_url, self) {
++            self.0
++                .shared
++                .get()
++                .preload_progress
++                .awaiting_import
++                .set(true);
++            return Ok(());
++        }
++
          let request = Request::get(asset_url);
-@@ -3987,6 +4065,7 @@
+ 
+-        let fut = LoadManager::load_asset_movie(context, request, self);
++        let fut = LoadManager::load_asset_movie(context, request, full_url, self);
+         self.0
+             .shared
+             .get()
+@@ -2060,6 +2172,19 @@ impl<'gc> MovieClip<'gc> {
+             // If we are not, then this must be queued to be ran first-thing.
+             // Note that the default `MovieClip` constructor is never run, unlike user-defined classes.
+             if let Some(constructor) = avm1_custom_constr.filter(|_| instantiated_by.is_avm()) {
++                // Clips made by `duplicateMovieClip` inherit the `onClipEvent(construct)`
++                // handlers of the original, which hold the parameters of components.
++                for flag in [ClipEventFlag::INITIALIZE, ClipEventFlag::CONSTRUCT] {
++                    for event_handler in self.clip_actions().iter() {
++                        if event_handler.effective_events.contains(flag) {
++                            let _ = activation.run_child_frame_for_action(
++                                "[Actions]",
++                                self.into(),
++                                event_handler.action_data.clone(),
++                            );
++                        }
++                    }
++                }
+                 let _ = constructor.construct_on_existing(&mut activation, object, &[]);
+                 return;
+             }
+@@ -2303,7 +2428,13 @@ impl<'gc> MovieClip<'gc> {
+             ActivationIdentifier::root("[AVM1 hitArea]"),
+             self.avm1_root(),
+         );
+-        let value = object.get(istr!("hitArea"), &mut activation).ok()?;
++        let actions_before = *activation.context.actions_since_timeout_check;
++        let value = object.get(istr!("hitArea"), &mut activation).ok();
++        if *activation.context.actions_since_timeout_check != actions_before {
++            // A getter was run, it may have changed anything.
++            activation.context.avm1.button_prototypes.clear();
++        }
++        let value = value?;
+         value
+             .as_object_resolving_clip(&mut activation)
+             .and_then(|o| o.as_display_object())
+@@ -2349,13 +2480,47 @@ impl<'gc> MovieClip<'gc> {
+                 self.avm1_root(),
+             );
+ 
+-            ClipEvent::BUTTON_EVENT_METHODS
+-                .iter()
+-                .copied()
+-                .any(|handler| {
+-                    let handler = AvmString::new_utf8(activation.gc(), handler);
+-                    object.has_property(&mut activation, handler)
++            BUTTON_EVENT_NAMES.with(|names| {
++                // The clip itself.
++                if object.has_any_own_property(&activation, names) {
++                    return true;
++                }
++
++                // Its prototype chain. Many clips share the same few prototypes.
++                if let crate::avm1::Value::Object(proto) = object.proto(&mut activation) {
++                    let key = proto.as_ptr() as usize;
++                    let cached = activation.context.avm1.button_prototypes.get(&key).copied();
++                    let has_handler = cached.unwrap_or_else(|| {
++                        let has_handler = names.iter().any(|name| {
++                            let name = AvmString::new(activation.gc(), name.name());
++                            proto.has_property(&mut activation, name)
++                        });
++                        activation
++                            .context
++                            .avm1
++                            .button_prototypes
++                            .insert(key, has_handler);
++                        has_handler
++                    });
++                    if has_handler {
++                        return true;
++                    }
++                }
++
++                // Children named like a handler.
++                let case_sensitive = activation.is_case_sensitive();
++                self.iter_render_list().any(|child| {
++                    child.name().is_some_and(|child_name| {
++                        names.iter().any(|name| {
++                            if case_sensitive {
++                                child_name.as_wstr() == name.name()
++                            } else {
++                                child_name.eq_ignore_case(name.name())
++                            }
++                        })
++                    })
+                 })
++            })
+         } else {
+             false
+         }
+@@ -3987,6 +4152,7 @@ impl<'gc, 'a> MovieClipShared<'gc> {
      }
  
      #[inline]
@@ -164,11 +678,10 @@ diff --git a/core/src/display_object/movie_clip.rs b/core/src/display_object/mov
      fn import_exports_of_importer(&self, context: &mut UpdateContext<'gc>) {
          let Some(importer_library) = self
              .importer_movie
-@@ -4083,6 +4162,23 @@
-                             export.id
+@@ -4084,6 +4250,23 @@ impl<'gc, 'a> MovieClipShared<'gc> {
                          );
                      }
-+                }
+                 }
 +
 +                // Flash Player makes every export of an imported movie reachable from
 +                // the importer (and from the importer's own importers), not only the
@@ -185,13 +698,27 @@ diff --git a/core/src/display_object/movie_clip.rs b/core/src/display_object/mov
 +                        .library_for_movie_mut(importer_clip.movie())
 +                        .register_inherited_export(name, export.id, character);
 +                    importer = importer_clip.0.shared.get().importer_movie;
-                 }
++                }
              } else {
                  tracing::error!(
+                     "Export asset: {} (ID: {}) not found in library",
+@@ -5076,3 +5259,11 @@ impl ClipEventHandler {
+         }
+     }
+ }
++
++thread_local! {
++    /// The handlers that make a clip behave like a button, see [`MovieClip::is_button_mode`].
++    static BUTTON_EVENT_NAMES: Vec<HashedName> = ClipEvent::BUTTON_EVENT_METHODS
++        .iter()
++        .map(|name| HashedName::new(name.as_bytes()))
++        .collect();
++}
 diff --git a/core/src/library.rs b/core/src/library.rs
+index 8954fb2..a618568 100644
 --- a/core/src/library.rs
 +++ b/core/src/library.rs
-@@ -95,6 +95,10 @@
+@@ -95,6 +95,10 @@ pub struct MovieLibrary<'gc> {
      characters: HashMap<CharacterId, Character<'gc>>,
      export_characters: Avm1PropertyMap<'gc, CharacterId>,
      imported_assets: HashMap<AvmString<'gc>, CharacterId>,
@@ -202,7 +729,7 @@ diff --git a/core/src/library.rs b/core/src/library.rs
      jpeg_tables: Option<SwfSlice>,
      fonts: FontMap<'gc>,
      avm2_domain: Option<Avm2Domain<'gc>>,
-@@ -106,6 +110,7 @@
+@@ -106,6 +110,7 @@ impl<'gc> MovieLibrary<'gc> {
              swf,
              characters: HashMap::new(),
              imported_assets: HashMap::new(),
@@ -210,7 +737,7 @@ diff --git a/core/src/library.rs b/core/src/library.rs
              export_characters: Avm1PropertyMap::new(),
              jpeg_tables: None,
              fonts: Default::default(),
-@@ -190,7 +195,38 @@
+@@ -190,7 +195,38 @@ impl<'gc> MovieLibrary<'gc> {
          {
              return Some((*id, *character));
          }
@@ -250,7 +777,7 @@ diff --git a/core/src/library.rs b/core/src/library.rs
      }
  
      pub fn character_id_by_import_name(&self, name: &WStr) -> Option<CharacterId> {
-@@ -430,11 +466,16 @@
+@@ -430,11 +466,56 @@ pub struct Library<'gc> {
      /// A list of the symbols associated with specific AVM2 constructor
      /// prototypes.
      avm2_class_registry: Avm2ClassRegistry<'gc>,
@@ -258,21 +785,59 @@ diff --git a/core/src/library.rs b/core/src/library.rs
 +    /// Movies fully loaded through `ImportAssets`, by URL. Flash Player loads a
 +    /// shared library only once; later imports of the same URL reuse it.
 +    imported_movies: HashMap<String, SwfMovie<'gc>>,
++
++    /// Imports being loaded, by URL, with the other movies waiting for them.
++    pending_imports: HashMap<String, Vec<crate::display_object::MovieClip<'gc>>>,
++
++    /// Every movie loaded through `ImportAssets`, even partially.
++    all_imported_movies: std::collections::HashSet<SwfMovie<'gc>>,
  }
  
  impl<'gc> Library<'gc> {
++    /// Whether this movie was loaded as a shared library, through `ImportAssets`.
++    pub fn is_imported_movie(&self, movie: SwfMovie<'gc>) -> bool {
++        self.all_imported_movies.contains(&movie)
++    }
++
++    pub fn mark_imported_movie(&mut self, movie: SwfMovie<'gc>) {
++        self.all_imported_movies.insert(movie);
++    }
++
++    /// If this URL is already being imported, registers `importer` as waiting for it and
++    /// returns `true`. Otherwise the caller must load it.
++    pub fn wait_for_import(
++        &mut self,
++        url: &str,
++        importer: crate::display_object::MovieClip<'gc>,
++    ) -> bool {
++        if let Some(waiters) = self.pending_imports.get_mut(url) {
++            waiters.push(importer);
++            true
++        } else {
++            self.pending_imports.insert(url.to_string(), Vec::new());
++            false
++        }
++    }
++
++    pub fn take_import_waiters(
++        &mut self,
++        url: &str,
++    ) -> Vec<crate::display_object::MovieClip<'gc>> {
++        self.pending_imports.remove(url).unwrap_or_default()
++    }
++
      pub fn empty() -> Self {
          Self {
 +            imported_movies: HashMap::new(),
++            pending_imports: HashMap::new(),
++            all_imported_movies: Default::default(),
              movie_libraries: MovieLibraries::new(),
              device_fonts: Default::default(),
              global_fonts: Default::default(),
-@@ -456,6 +497,19 @@
- 
-     pub fn known_movies(&self) -> impl Iterator<Item = SwfMovie<'gc>> {
+@@ -458,6 +539,19 @@ impl<'gc> Library<'gc> {
          self.movie_libraries.known_movies()
-+    }
-+
+     }
+ 
 +    /// A movie already fully loaded through `ImportAssets` from this URL.
 +    pub fn imported_movie(&self, url: &str) -> Option<SwfMovie<'gc>> {
 +        self.imported_movies.get(url).copied()
@@ -284,13 +849,57 @@ diff --git a/core/src/library.rs b/core/src/library.rs
 +        self.imported_movies
 +            .entry(movie.url().to_string())
 +            .or_insert(movie);
-     }
- 
++    }
++
      /// Returns the default Font implementations behind the built in names (ie `_sans`)
+     pub fn default_font(
+         &mut self,
 diff --git a/core/src/loader.rs b/core/src/loader.rs
+index bb2c6af..27708d7 100644
 --- a/core/src/loader.rs
 +++ b/core/src/loader.rs
-@@ -361,6 +361,7 @@
+@@ -246,6 +246,11 @@ impl<'gc> LoadManager<'gc> {
+         handle
+     }
+ 
++    /// Whether any movie is currently loading.
++    pub fn is_loading(&self) -> bool {
++        !self.0.is_empty()
++    }
++
+     /// Remove a completed loader.
+     /// This is used to remove a loader after the loading or unloading process has completed.
+     pub fn remove_loader(&mut self, handle: LoaderHandle) {
+@@ -340,6 +345,7 @@ impl<'gc> LoadManager<'gc> {
+     pub fn load_asset_movie(
+         uc: &UpdateContext<'gc>,
+         request: Request,
++        full_url: String,
+         importer_movie: MovieClip<'gc>,
+     ) -> OwnedFuture<(), Error> {
+         // TODO: Observe more closely how this should behave in AVM2.
+@@ -351,8 +357,19 @@ impl<'gc> LoadManager<'gc> {
+ 
+         Box::pin(async move {
+             let fetch = player.lock().unwrap().fetch(request, FetchReason::LoadSwf);
++            let response = wait_for_full_response(fetch).await;
++
++            if !matches!(&response, Ok((_, url, _, _)) if *url == full_url) {
++                // Failed or redirected: let the next imports try again by themselves.
++                let mut player = player.lock().unwrap();
++                player.mutate_with_update_context(|uc| {
++                    for waiter in uc.library.take_import_waiters(&full_url) {
++                        MovieClip::complete_import(uc, waiter);
++                    }
++                });
++            }
+ 
+-            match wait_for_full_response(fetch).await {
++            match response {
+                 // TODO: In some cases, if the fetched url is a directory,
+                 // FP will ignore it and continue to execute the movie.
+                 Ok((body, url, _status, _redirected)) => {
+@@ -361,6 +378,7 @@ impl<'gc> LoadManager<'gc> {
  
                      player.lock().unwrap().mutate_with_update_context(|uc| {
                          let importer_movie = importer_movie.fetch(uc);
@@ -298,7 +907,15 @@ diff --git a/core/src/loader.rs b/core/src/loader.rs
  
                          if matches!(content_type, ContentType::Swf) {
                              let movie = SwfMovieData::from_data(
-@@ -388,6 +389,12 @@
+@@ -372,6 +390,7 @@ impl<'gc> LoadManager<'gc> {
+                             .expect("Could not load movie");
+ 
+                             let movie = SwfMovie::new(uc.gc(), movie);
++                            uc.library.mark_imported_movie(movie);
+ 
+                             let clip = MovieClip::new_import_assets(uc, movie, importer_movie);
+ 
+@@ -388,6 +407,12 @@ impl<'gc> LoadManager<'gc> {
                                  url,
                                  res
                              );
@@ -306,12 +923,12 @@ diff --git a/core/src/loader.rs b/core/src/loader.rs
 +                            // not fully preloaded yet, and its importer must keep waiting.
 +                            fully_preloaded = res;
 +                            if res {
-+                                uc.library.register_imported_movie(clip.movie());
++                                MovieClip::imported_movie_ready(uc, clip.movie());
 +                            }
                          } else {
                              tracing::warn!(
                                  "Unsupported content type for ImportAssets: {:?}",
-@@ -395,7 +402,9 @@
+@@ -395,7 +420,9 @@ impl<'gc> LoadManager<'gc> {
                              );
                          }
  
@@ -322,3 +939,440 @@ diff --git a/core/src/loader.rs b/core/src/loader.rs
                      });
                      Ok(())
                  }
+diff --git a/core/src/player.rs b/core/src/player.rs
+index 2ff4450..f86a3a6 100644
+--- a/core/src/player.rs
++++ b/core/src/player.rs
+@@ -359,6 +359,12 @@ pub struct Player {
+     forced_frame_rate: bool,
+     actions_since_timeout_check: u32,
+ 
++    /// Shared libraries to load in advance, see [`Player::preload_import`].
++    import_preloads: Vec<String>,
++
++    /// Number of frames left before loading them.
++    import_preload_delay: u32,
++
+     frame_phase: FramePhase,
+ 
+     stub_tracker: StubCollection,
+@@ -507,6 +513,46 @@ impl Player {
+         });
+     }
+ 
++    /// Loads a shared library shortly after the start of the movie, before any content asks
++    /// for it with `ImportAssets`. Content importing it later doesn't have to wait.
++    pub fn preload_import(&mut self, url: String) {
++        self.import_preloads.push(url);
++    }
++
++    fn start_import_preloads(&mut self) {
++        if self.import_preloads.is_empty() {
++            return;
++        }
++        if self.import_preload_delay > 0 {
++            self.import_preload_delay -= 1;
++            return;
++        }
++        let urls = std::mem::take(&mut self.import_preloads);
++        self.mutate_with_update_context(|context| {
++            for url in urls {
++                let Ok(full_url) = context.navigator.resolve_url(&url) else {
++                    tracing::error!("Invalid URL to preload: {url}");
++                    continue;
++                };
++                let full_url = full_url.to_string();
++                // The import needs a movie to import into: use an empty one.
++                let movie = SwfMovie::new(
++                    context.gc(),
++                    SwfMovieData::empty(context.root_swf.version(), None),
++                );
++                let importer = crate::display_object::MovieClip::new(movie, context.gc());
++                if context.library.imported_movie(&full_url).is_none()
++                    && !context.library.wait_for_import(&full_url, importer)
++                {
++                    let request = Request::get(url);
++                    let future =
++                        LoadManager::load_asset_movie(context, request, full_url, importer);
++                    context.navigator.spawn_future(future);
++                }
++            }
++        });
++    }
++
+     /// Get rough estimate of the max # of times we can update the frame.
+     ///
+     /// In some cases, we might want to update several times in a row.
+@@ -583,6 +629,7 @@ impl Player {
+             let elapsed = timer.elapsed().as_millis() as f64;
+ 
+             self.add_frame_timing(elapsed);
++            self.start_import_preloads();
+ 
+             self.frame_accumulator -= frame_duration;
+             frame += 1;
+@@ -599,6 +646,12 @@ impl Player {
+                 self.set_run_state(RunState::Suspended);
+                 break;
+             }
++
++            // Loads only progress between ticks. Don't catch up several frames at once while some
++            // are pending: content often expects small local files within a couple of frames.
++            if self.mutate_with_update_context(|context| context.load_manager.is_loading()) {
++                break;
++            }
+         }
+ 
+         // Now that we're done running code,
+@@ -694,12 +747,30 @@ impl Player {
+ 
+     pub fn prepare_context_menu(&mut self) -> Vec<ContextMenuItem> {
+         self.mutate_with_update_context(|context| {
++            let display_obj = Player::get_context_menu_display_object(context);
++
++            // In AVM1, `ContextMenu.onSelect` is called even if the menu itself is hidden
++            // by `Stage.showMenu`. Games use it to handle the right click themselves.
+             if !context.stage.show_menu() {
++                if let Some(obj) = display_obj.and_then(|obj| obj.object1()) {
++                    let mut activation =
++                        Activation::from_stub(context, ActivationIdentifier::root("[ContextMenu]"));
++                    if let Ok(Value::Object(menu)) = obj.get(istr!("menu"), &mut activation)
++                        && let Ok(Value::Object(on_select)) =
++                            menu.get(istr!("onSelect"), &mut activation)
++                        && let Some(display_obj) = display_obj
++                    {
++                        Self::run_context_menu_custom_callback(
++                            menu,
++                            on_select,
++                            display_obj,
++                            activation.context,
++                        );
++                    }
++                }
+                 return vec![];
+             }
+ 
+-            let display_obj = Player::get_context_menu_display_object(context);
+-
+             let menu = if let Some(obj) = display_obj.and_then(|obj| obj.object1()) {
+                 let mut activation =
+                     Activation::from_stub(context, ActivationIdentifier::root("[ContextMenu]"));
+@@ -709,7 +780,14 @@ impl Player {
+                     if let Ok(Value::Object(on_select)) =
+                         menu.get(istr!("onSelect"), &mut activation)
+                     {
+-                        Self::run_context_menu_custom_callback(menu, on_select, activation.context);
++                        if let Some(display_obj) = display_obj {
++                            Self::run_context_menu_custom_callback(
++                                menu,
++                                on_select,
++                                display_obj,
++                                activation.context,
++                            );
++                        }
+                     }
+                     Some(menu)
+                 } else {
+@@ -772,7 +850,15 @@ impl Player {
+             if let Some(menu) = menu {
+                 match menu.callback(index) {
+                     ContextMenuCallback::Avm1 { item, callback } => {
+-                        Self::run_context_menu_custom_callback(*item, *callback, context)
++                        if let Some(display_obj) = menu.get_display_object() {
++                            let (item, callback) = (*item, *callback);
++                            Self::run_context_menu_custom_callback(
++                                item,
++                                callback,
++                                display_obj,
++                                context,
++                            )
++                        }
+                     }
+                     ContextMenuCallback::Play => Self::toggle_play_root_movie(context),
+                     ContextMenuCallback::Forward => Self::forward_root_movie(context),
+@@ -831,10 +917,9 @@ impl Player {
+     fn run_context_menu_custom_callback<'gc>(
+         item: Object<'gc>,
+         callback: Object<'gc>,
++        display_object: DisplayObject<'gc>,
+         context: &mut UpdateContext<'gc>,
+     ) {
+-        if let Some(menu_state) = context.current_context_menu
+-            && let Some(display_object) = menu_state.get_display_object()
+         {
+             let mut activation = Activation::from_nothing(
+                 context,
+@@ -2422,11 +2507,48 @@ impl Player {
+         self.update_mouse_state(EnumSet::empty(), false, &mut false);
+ 
+         // GC
+-        self.gc_arena.borrow_mut().collect_debt();
++        self.collect_garbage_incrementally();
+ 
+         rval
+     }
+ 
++    /// Pays off the garbage collector's allocation debt in small steps.
++    ///
++    /// A burst of allocations (e.g. a script building a large UI) creates a debt that takes
++    /// hundreds of milliseconds to pay at once on a large heap, freezing the movie. The work
++    /// is spread over the following updates instead. The time budget grows with the debt, so
++    /// the collector always keeps up with sustained allocation.
++    fn collect_garbage_incrementally(&self) {
++        const STEP: f64 = 1000.0;
++        const BUDGET_MS: f64 = 1.5;
++
++        let mut arena = self.gc_arena.borrow_mut();
++        let debt = arena.metrics().allocation_debt();
++        if debt <= 0.0 {
++            return;
++        }
++
++        let heap = arena.metrics().total_gc_count().max(1) as f64;
++        let budget = BUDGET_MS * (1.0 + 20.0 * debt / heap);
++        let start = Instant::now();
++        loop {
++            let debt = arena.metrics().allocation_debt();
++            if debt <= 0.0 {
++                break;
++            }
++
++            // Hide the rest of the debt from the collector while it runs a single step.
++            let held_back = (debt - STEP).max(0.0);
++            arena.metrics().adjust_debt(-held_back);
++            arena.collect_debt();
++            arena.metrics().adjust_debt(held_back);
++
++            if start.elapsed().as_secs_f64() * 1000.0 >= budget {
++                break;
++            }
++        }
++    }
++
+     pub fn flush_shared_objects(&mut self) {
+         self.update(|context| {
+             if let Some(mut avm1_activation) =
+@@ -2472,8 +2594,10 @@ impl Player {
+ 
+     /// Apply worker state changes and dispatch their `workerState` events.
+     pub fn update_workers(&mut self) {
+-        self.update(|context| {
++        // The mouse state and the garbage are handled by the next update of this tick.
++        self.mutate_with_update_context(|context| {
+             Avm2::update_pending_workers(context);
++            Self::run_actions(context);
+         });
+     }
+ 
+@@ -3101,6 +3225,8 @@ impl PlayerBuilder {
+                 time_til_next_timer: None,
+                 max_execution_duration: self.max_execution_duration,
+                 actions_since_timeout_check: 0,
++                import_preloads: Vec::new(),
++                import_preload_delay: 120,
+ 
+                 // Input
+                 input: InputManager::new(self.gamepad_button_mapping),
+@@ -3268,6 +3394,7 @@ fn run_mouse_pick<'gc>(
+     context: &mut UpdateContext<'gc>,
+     require_button_mode: bool,
+ ) -> Option<InteractiveObject<'gc>> {
++    context.avm1.button_prototypes.clear();
+     context.stage.iter_render_list().rev().find_map(|level| {
+         level.as_interactive().and_then(|l| {
+             if l.as_displayobject().movie().is_action_script_3() {
+diff --git a/desktop/Cargo.toml b/desktop/Cargo.toml
+index 0a65a31..78b6d3c 100644
+--- a/desktop/Cargo.toml
++++ b/desktop/Cargo.toml
+@@ -41,6 +41,7 @@ futures = { workspace = true }
+ gilrs = "0.11"
+ image = { workspace = true, features = ["png"] }
+ memmap2 = { workspace = true }
++mimalloc = { version = "0.1", default-features = false }
+ os_info = { version = "3", default-features = false }
+ rand = { workspace = true, default-features = true }
+ rfd = { workspace = true }
+diff --git a/desktop/src/cli.rs b/desktop/src/cli.rs
+index ac9b0f8..609219e 100644
+--- a/desktop/src/cli.rs
++++ b/desktop/src/cli.rs
+@@ -213,6 +213,16 @@ pub struct Opt {
+     #[clap(long)]
+     pub dummy_external_interface: bool,
+ 
++    /// Load a shared library (an SWF used through `ImportAssets`) shortly after startup,
++    /// before the movie needs it. Can be repeated.
++    #[clap(long)]
++    pub preload_import: Vec<String>,
++
++    /// Read the files under an URL from a directory instead: `URL=DIRECTORY`.
++    /// Files missing from the directory are still requested from the URL.
++    #[clap(long, value_parser(parse_local_mirror))]
++    pub local_mirror: Vec<(Url, std::path::PathBuf)>,
++
+     /// Hides the menu bar (the bar at the top of the window).
+     #[clap(long)]
+     pub no_gui: bool,
+@@ -262,6 +272,13 @@ fn parse_movie_file_or_url(path: &str) -> Result<Url, Error> {
+     crate::util::parse_url(Path::new(path))
+ }
+ 
++fn parse_local_mirror(value: &str) -> Result<(Url, std::path::PathBuf), Error> {
++    let (url, directory) = value
++        .split_once('=')
++        .ok_or_else(|| anyhow!("expected URL=DIRECTORY, got `{value}`"))?;
++    Ok((Url::parse(url)?, directory.into()))
++}
++
+ fn parse_duration_seconds(value: &str) -> Result<Duration, Error> {
+     Ok(Duration::from_secs_f64(value.parse()?))
+ }
+diff --git a/desktop/src/main.rs b/desktop/src/main.rs
+index 2265dc2..ac8851f 100644
+--- a/desktop/src/main.rs
++++ b/desktop/src/main.rs
+@@ -39,6 +39,12 @@ use tracing_subscriber::layer::SubscriberExt;
+ use tracing_subscriber::util::SubscriberInitExt;
+ use url::Url;
+ 
++/// Ruffle allocates a lot of small objects, which the default allocators of Windows and macOS
++/// are slow at.
++#[cfg(not(feature = "tracy"))]
++#[global_allocator]
++static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
++
+ thread_local! {
+     static CALLSTACK: RefCell<Option<StaticCallstack>> = RefCell::default();
+     static RENDER_INFO: RefCell<Option<String>> = RefCell::default();
+diff --git a/desktop/src/player.rs b/desktop/src/player.rs
+index 2d0e737..44dfae2 100644
+--- a/desktop/src/player.rs
++++ b/desktop/src/player.rs
+@@ -54,6 +54,8 @@ pub struct LaunchOptions {
+     pub gamepad_button_mapping: HashMap<GamepadButton, KeyCode>,
+     pub avm2_early_binding_enabled: bool,
+     pub avm2_dse_enabled: bool,
++    pub preload_imports: Vec<String>,
++    pub local_mirrors: Vec<(Url, PathBuf)>,
+ }
+ 
+ impl From<&GlobalPreferences> for LaunchOptions {
+@@ -106,6 +108,8 @@ impl From<&GlobalPreferences> for LaunchOptions {
+             gamepad_button_mapping: HashMap::from_iter(value.cli.gamepad_button.iter().cloned()),
+             avm2_early_binding_enabled: !value.cli.disable_avm2_early_binding,
+             avm2_dse_enabled: !value.cli.disable_avm2_dse,
++            preload_imports: value.cli.preload_import.clone(),
++            local_mirrors: value.cli.local_mirror.clone(),
+         }
+     }
+ }
+@@ -211,6 +215,8 @@ impl ActivePlayer {
+                     gamepad_button_mapping: opt.gamepad_button_mapping.clone(),
+                     avm2_early_binding_enabled: opt.avm2_early_binding_enabled,
+                     avm2_dse_enabled: opt.avm2_dse_enabled,
++            preload_imports: Vec::new(),
++                    local_mirrors: Vec::new(),
+                 })
+             }
+         };
+@@ -241,7 +247,8 @@ impl ActivePlayer {
+                 initial_allow_list,
+                 opt.filesystem_access_mode,
+             ),
+-        );
++        )
++        .with_local_mirrors(opt.local_mirrors.clone());
+ 
+         if cfg!(feature = "external_video") && preferences.openh264_enabled() {
+             #[cfg(feature = "external_video")]
+@@ -370,6 +377,9 @@ impl ActivePlayer {
+                 opt.player.parameters.to_owned(),
+                 Box::new(on_metadata),
+             );
++            for url in &opt.preload_imports {
++                player_lock.preload_import(url.clone());
++            }
+ 
+             player_lock.set_default_font(
+                 DefaultFont::Serif,
+diff --git a/frontend-utils/src/backends/navigator.rs b/frontend-utils/src/backends/navigator.rs
+index 798dfe5..611354d 100644
+--- a/frontend-utils/src/backends/navigator.rs
++++ b/frontend-utils/src/backends/navigator.rs
+@@ -18,7 +18,7 @@ use std::fs::File;
+ use std::future::Future;
+ use std::io;
+ use std::io::ErrorKind;
+-use std::path::Path;
++use std::path::{Component, Path, PathBuf};
+ use std::rc::Rc;
+ use std::sync::{Arc, Mutex};
+ use std::time::Duration;
+@@ -64,6 +64,27 @@ pub struct ExternalNavigatorBackend<F: FutureSpawner<Error>, I: NavigatorInterfa
+     content: Rc<PlayingContent>,
+ 
+     interface: I,
++
++    /// Directories holding the files served under an URL, see [`Self::with_local_mirrors`].
++    local_mirrors: Vec<(Url, PathBuf)>,
++}
++
++/// Finds the file mirroring `url`, which must exist inside the directory of one of `mirrors`.
++fn local_mirror_path(mirrors: &[(Url, PathBuf)], url: &Url) -> Option<PathBuf> {
++    mirrors.iter().find_map(|(base, directory)| {
++        if base.origin() != url.origin() {
++            return None;
++        }
++        let relative = url.path().strip_prefix(base.path())?;
++        let relative = urlencoding::decode(relative).ok()?;
++        let relative = Path::new(&*relative);
++        // Never leave the directory: no `..`, no absolute path, no drive.
++        if relative.components().any(|c| !matches!(c, Component::Normal(_))) {
++            return None;
++        }
++        let path = directory.join(relative);
++        path.is_file().then_some(path)
++    })
+ }
+ 
+ impl<F: FutureSpawner<Error>, I: NavigatorInterface> ExternalNavigatorBackend<F, I> {
+@@ -130,8 +151,17 @@ impl<F: FutureSpawner<Error>, I: NavigatorInterface> ExternalNavigatorBackend<F,
+             socket_mode,
+             content,
+             interface,
++            local_mirrors: Vec::new(),
+         }
+     }
++
++    /// Declares directories holding the same files as an URL. They are then read directly,
++    /// which is much faster than going through a local HTTP server: many small files are
++    /// available within a frame, as content expects of a warm browser cache.
++    pub fn with_local_mirrors(mut self, mirrors: Vec<(Url, PathBuf)>) -> Self {
++        self.local_mirrors = mirrors;
++        self
++    }
+ }
+ 
+ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
+@@ -194,6 +224,20 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
+             }
+         };
+ 
++        if request.method() == NavigationMethod::Get
++            && let Some(path) = local_mirror_path(&self.local_mirrors, &processed_url)
++            && let Ok(body) = std::fs::read(&path)
++        {
++            let response: Box<dyn SuccessResponse> = Box::new(Response {
++                url: processed_url.to_string(),
++                response_body: ResponseBody::File(Ok(body)),
++                text_encoding: None,
++                status: 200,
++                redirected: false,
++            });
++            return async_return(Ok(response));
++        }
++
+         let client = self.client.clone();
+ 
+         match processed_url.scheme() {

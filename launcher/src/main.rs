@@ -100,8 +100,8 @@ fn travail(cfg: Config, etat: Partage, jeu: Arc<Mutex<Option<Child>>>) {
         if !client.join("preloader.swf").is_file() {
             return Err("le client n'est pas installe (preloader.swf manquant)".into());
         }
-        let port = serveur::demarrer(client).map_err(|e| format!("serveur local : {e}"))?;
-        let enfant = lancer_ruffle(&cfg, port)?;
+        let port = serveur::demarrer(client.clone()).map_err(|e| format!("serveur local : {e}"))?;
+        let enfant = lancer_ruffle(&cfg, port, &client)?;
         *jeu.lock().unwrap() = Some(enfant);
         poser(&etat, Etape::EnJeu);
         Ok(())
@@ -111,7 +111,7 @@ fn travail(cfg: Config, etat: Partage, jeu: Arc<Mutex<Option<Child>>>) {
     }
 }
 
-fn lancer_ruffle(cfg: &Config, port: u16) -> Result<Child, String> {
+fn lancer_ruffle(cfg: &Config, port: u16, client: &std::path::Path) -> Result<Child, String> {
     if !cfg.ruffle.is_file() {
         return Err(format!("Ruffle introuvable : {}", cfg.ruffle.display()));
     }
@@ -119,6 +119,8 @@ fn lancer_ruffle(cfg: &Config, port: u16) -> Result<Child, String> {
     for sous in ["ruffle", "sauvegardes", "cache"] {
         std::fs::create_dir_all(d.join(sous)).map_err(|e| e.to_string())?;
     }
+    let mut miroir = std::ffi::OsString::from(format!("http://127.0.0.1:{port}/="));
+    miroir.push(client);
     Command::new(&cfg.ruffle)
         .arg("--config").arg(d.join("ruffle"))
         .arg("--save-directory").arg(d.join("sauvegardes"))
@@ -128,6 +130,10 @@ fn lancer_ruffle(cfg: &Config, port: u16) -> Result<Child, String> {
         .args(["--filesystem-access-mode", "allow"])
         .args(["--open-url-mode", "confirm"])
         .args(["--width", "1100", "--height", "800"])
+        // Accessoires des personnages : charges pendant l'ecran de connexion (60 fichiers).
+        .args(["--preload-import", "clips/sprites/accessories/accessories.swf"])
+        // Les fichiers du client sont lus sur le disque, sans passer par le serveur local.
+        .arg("--local-mirror").arg(miroir)
         .arg(format!("http://127.0.0.1:{port}/preloader.swf"))
         .spawn()
         .map_err(|e| format!("impossible de lancer Ruffle : {e}"))

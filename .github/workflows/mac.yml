@@ -50,7 +50,7 @@ jobs:
 
       - name: Compiler Ruffle
         working-directory: ruffle
-        run: cargo build --locked --release --package ruffle_desktop --features fontconfig-dlopen,jpegxr --target ${{ matrix.target }}
+        run: cargo build --locked --profile dist --package ruffle_desktop --features fontconfig-dlopen,jpegxr --target ${{ matrix.target }}
 
       - name: Compiler le launcher
         working-directory: launcher
@@ -60,7 +60,7 @@ jobs:
         with:
           name: bin-${{ matrix.target }}
           path: |
-            ruffle/target/${{ matrix.target }}/release/ruffle_desktop
+            ruffle/target/${{ matrix.target }}/dist/ruffle_desktop
             launcher/target/${{ matrix.target }}/release/exio-launcher
 
   emballer:
